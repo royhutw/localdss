@@ -285,7 +285,7 @@ signage-content/
 本系統由 **Claude**（Anthropic 開發的 AI 助理）依據使用者需求規格設計與撰寫。
 
 - 系統架構設計、程式碼撰寫、文件撰寫：Claude (claude.ai)
-- 需求定義與測試：使用者
+- 需求定義與測試：Roy Hu<royhutw@gmail.com>
 
 > *This project was fully designed and implemented by Claude, an AI assistant made by Anthropic, based on user-provided specifications.*
 
