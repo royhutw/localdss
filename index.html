@@ -939,20 +939,32 @@ function buildGrid(slots) {
 // ══════════════════════════════════════════════════════════
 class SlotManager {
     constructor(slotConfig, index) {
-    this.config   = slotConfig || {};
+        this.config   = slotConfig || {};
     this.index    = index;
     this.files    = this.config.files || [];
     this.duration = this.config.duration || 5000;
     this.cursor   = 0;
     this.timer    = null;
     this.el       = document.getElementById(`slot-${index}`);
+    this.resizeObserver = null;
   }
 
-  async start() {
+  // Re-run the oversize check whenever the slot container is resized
+  // (window resize, fullscreen toggle, layout change). Without this the
+  // badge would keep a stale verdict from the original window size.
+  observeResize() {
+    if (!this.el || typeof ResizeObserver === 'undefined') return;
+
+    this.resizeObserver = new ResizeObserver(() => this.checkOversize());
+    this.resizeObserver.observe(this.el);
+  }
+
+    async start() {
     if (!this.files.length) {
       this.el.querySelector('.slot-msg').innerHTML = '<div class="icon">📭</div><div>無媒體檔案</div>';
       return;
     }
+    this.observeResize();
     await this.showCurrent();
     this.scheduleNext();
   }
@@ -989,16 +1001,20 @@ class SlotManager {
     }
     const blobUrl = cached.blobUrl;
 
-    // Clear previous media
+        // Clear previous media
     const prev = this.el.querySelector('img, video');
     if (prev) {
       prev.remove();
     }
+    // Hide the badge while the next file loads, so a stale verdict from the
+    // previous file is not shown in the meantime.
+    const badge = this.el.querySelector('.oversize-badge');
+    if (badge) badge.style.display = 'none';
     // Clear loading message
     const msg = this.el.querySelector('.slot-msg');
     if (msg) msg.style.display = 'none';
 
-    if (isVideo) {
+        if (isVideo) {
       const vid       = document.createElement('video');
       vid.src         = blobUrl;
       vid.muted       = true;
@@ -1006,25 +1022,70 @@ class SlotManager {
       vid.loop        = true;
       vid.playsInline = true;
       vid.style.cssText = 'max-width:100%;max-height:100%;object-fit:contain;';
+
+      // videoWidth/videoHeight are only available AFTER metadata loads, so
+      // the oversize check must be deferred to that event. Checking right
+      // after appendChild() always saw 0×0 and never showed the badge.
+      vid.addEventListener('loadedmetadata', () => this.checkOversize(), { once: true });
+      vid.addEventListener('error', () => {
+        console.warn(`[Slot ${this.index}] 影片無法解碼: ${filename}`);
+      });
+
       this.el.appendChild(vid);
       vid.play().catch(() => {});
-      this.checkOversize(vid.videoWidth || 0, vid.videoHeight || 0);
     } else {
       const img   = document.createElement('img');
       img.src     = blobUrl;
       img.alt     = filename;
-      img.onload  = () => this.checkOversize(img.naturalWidth, img.naturalHeight);
-      img.onerror = () => { img.remove(); };
+      img.onload  = () => this.checkOversize();
+      img.onerror = () => {
+        console.warn(`[Slot ${this.index}] 圖片無法載入: ${filename}`);
+        img.remove();
+      };
       this.el.appendChild(img);
+
+      // Blob URLs can resolve from cache before onload is attached, in which
+      // case the event never fires — check immediately if already complete.
+      if (img.complete) this.checkOversize();
     }
   }
 
-  checkOversize(w, h) {
+    // Read the intrinsic size of whatever media is currently in this slot.
+  // Returns null when the media is not ready yet (e.g. a video whose
+  // metadata has not loaded — videoWidth/videoHeight are 0 at that point).
+  mediaIntrinsicSize() {
+    const media = this.el.querySelector('img, video');
+    if (!media) return null;
+
+    if (media.tagName === 'IMG') {
+      if (!media.complete || !media.naturalWidth) return null;
+      return { w: media.naturalWidth, h: media.naturalHeight };
+    }
+
+    // VIDEO: videoWidth/videoHeight stay 0 until loadedmetadata fires.
+    if (!media.videoWidth || !media.videoHeight) return null;
+    return { w: media.videoWidth, h: media.videoHeight };
+  }
+
+  // Compare the media's intrinsic size against the slot container and toggle
+  // the warning badge. Called on media load AND whenever the container is
+  // resized, since a media that fits at one window size may not fit at another.
+  checkOversize() {
     const badge = this.el.querySelector('.oversize-badge');
     if (!badge) return;
+
+    const size = this.mediaIntrinsicSize();
+    if (!size) {
+      // Not measurable yet — leave the badge hidden until a later check.
+      badge.style.display = 'none';
+      return;
+    }
+
     const cw = this.el.clientWidth;
     const ch = this.el.clientHeight;
-    badge.style.display = (w > cw || h > ch) ? 'block' : 'none';
+    if (!cw || !ch) return;   // container not laid out yet
+
+    badge.style.display = (size.w > cw || size.h > ch) ? 'block' : 'none';
   }
 
   scheduleNext() {
@@ -1039,8 +1100,12 @@ class SlotManager {
     this.cursor = (this.cursor + 1) % Math.max(this.files.length, 1);
   }
 
-  destroy() {
+    destroy() {
     clearTimeout(this.timer);
+    if (this.resizeObserver) {
+      this.resizeObserver.disconnect();
+      this.resizeObserver = null;
+    }
   }
 }
 
