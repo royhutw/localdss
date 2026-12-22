@@ -713,10 +713,12 @@ async function switchProgram(sched) {
   // Count actual rendered slot cells
   const renderedSlots = gridContainer.querySelectorAll('.slot').length;
 
-  // Build managers & start playback — one per rendered cell
+    // Build managers & start playback — one per rendered cell.
+  // The cycling index must match buildGrid()'s `i % definedSlots.length`
+  // so each cell gets the same slot config it was built for.
+  const schedSlots = Array.isArray(sched.slots) ? sched.slots : [];
   for (let i = 0; i < renderedSlots; i++) {
-    // Cycle through defined slots if fewer than rendered cells
-    const slotCfg = sched.slots[i % sched.slots.length];
+    const slotCfg = schedSlots.length ? schedSlots[i % schedSlots.length] : null;
     const mgr = new SlotManager(slotCfg, i);
     slotManagers.push(mgr);
     await mgr.start();
@@ -822,12 +824,19 @@ function buildGrid(slots) {
 
   gridContainer.innerHTML = '';
 
-  // For horizontal multi-split, we may have fewer slots defined than grid cells
-  // Fill up to grid cell count with the defined slots (cycling if needed)
+  // The number of cells is ALWAYS cols * rows — that is the only count the
+  // grid template can actually display. Deriving it from `slots.length` or
+  // from a single axis (rows for horizontal, cols for vertical) used to
+  // create extra cells that spilled outside the visible grid.
   const cellCount = cols * rows;
 
-  for (let i = 0; i < Math.max(slots.length, isHorizontal ? rows : cols); i++) {
-    const slotCfg = slots[i] || slots[slots.length - 1]; // fallback to last slot
+  // Cells are filled from the defined slots, cycling when there are fewer
+  // slots than cells. Extra slots beyond cellCount are intentionally dropped
+  // (and reported below) rather than rendered off-screen.
+  const definedSlots = Array.isArray(slots) ? slots : [];
+
+  for (let i = 0; i < cellCount; i++) {
+    const slotCfg = definedSlots[i % definedSlots.length];
     const div = document.createElement('div');
     div.classList.add('slot');
     div.id = `slot-${i}`;
@@ -841,23 +850,34 @@ function buildGrid(slots) {
     gridContainer.appendChild(div);
   }
 
+  // Warn when the schedule defines more slots than the layout can show.
+  if (definedSlots.length > cellCount) {
+    console.warn(
+      `[Layout] ${presetKey} (${cols}×${rows} = ${cellCount} 格) 無法顯示全部 ` +
+      `${definedSlots.length} 個 slot，已忽略後 ${definedSlots.length - cellCount} 個。`
+    );
+  }
+
   // Update status bar
   const presetLabels = {
     v1:'垂直全版', v2:'垂直2等分', v3:'垂直3等分',
     h1:'水平全版', h2:'水平2等分', h3:'水平3等分'
   };
-  statusLayout.textContent = `Layout: ${presetLabels[presetKey] || presetKey}`;
+  const dimSuffix = (cols !== preset.cols || rows !== preset.rows)
+    ? ` (${cols}×${rows})`
+    : '';
+  statusLayout.textContent = `Layout: ${presetLabels[presetKey] || presetKey}${dimSuffix}`;
 }
 
 // ══════════════════════════════════════════════════════════
 //  SLOT MANAGER
 // ══════════════════════════════════════════════════════════
 class SlotManager {
-  constructor(slotConfig, index) {
-    this.config   = slotConfig;
+    constructor(slotConfig, index) {
+    this.config   = slotConfig || {};
     this.index    = index;
-    this.files    = slotConfig.files || [];
-    this.duration = slotConfig.duration || 5000;
+    this.files    = this.config.files || [];
+    this.duration = this.config.duration || 5000;
     this.cursor   = 0;
     this.timer    = null;
     this.el       = document.getElementById(`slot-${index}`);
