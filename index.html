@@ -756,19 +756,58 @@ function showStandby() {
 // ══════════════════════════════════════════════════════════
 //  GRID BUILDER  —  supports v1/v2/v3/h1/h2/h3 presets
 // ══════════════════════════════════════════════════════════
+// Read a positive integer from a layout object, or null when absent/invalid.
+function readLayoutDim(obj, key) {
+  const n = Number(obj?.[key]);
+  return (Number.isInteger(n) && n > 0) ? n : null;
+}
+
 function resolveLayout(slots) {
-  // Priority: per-schedule layout > config.layout.preset > UI selection
+  // Each layout property is resolved independently, using the same
+  // priority chain: per-schedule > global config > UI selection > preset.
+  //
+  // NOTE: columns/rows must NOT be read from config.layout unconditionally.
+  // Doing so lets a global { columns: 1, rows: 3 } silently override a
+  // per-schedule { preset: 'v3' } and flip the split direction on screen.
+  const schedLayout = activeProgram?.layout || null;
+  const globalLayout = config?.layout || null;
+
+  // 1) preset key
   const presetKey =
-    activeProgram?.layout?.preset ||
-    config?.layout?.preset ||
+    schedLayout?.preset ||
+    globalLayout?.preset ||
     uiLayout ||
     'v3';
 
   const preset = LAYOUT_PRESETS[presetKey] || LAYOUT_PRESETS['v3'];
 
-  // Allow explicit column/row overrides in config
-  const cols = config?.layout?.columns || preset.cols;
-  const rows = config?.layout?.rows    || preset.rows;
+  // 2) columns / rows — only taken from the SAME layer that supplied the
+  //    preset. A layer that only sets `preset` contributes no dimensions,
+  //    so it can never clobber dimensions coming from a lower-priority layer.
+  const layers = [schedLayout, globalLayout];
+  let cols = null, rows = null;
+
+  for (const layer of layers) {
+    if (!layer) continue;
+    const layerPreset = layer?.preset || null;
+
+    // This layer explicitly chose the preset we ended up using →
+    // its explicit columns/rows win.
+    if (layerPreset === presetKey) {
+      cols = readLayoutDim(layer, 'columns') ?? cols;
+      rows = readLayoutDim(layer, 'rows')    ?? rows;
+    }
+    // This layer only sets columns/rows (no preset) → it is a global
+    // dimension override and applies only if nothing higher claimed them.
+    else if (!layerPreset) {
+      cols = cols ?? readLayoutDim(layer, 'columns');
+      rows = rows ?? readLayoutDim(layer, 'rows');
+    }
+  }
+
+  // 3) fall back to whatever the resolved preset defines
+  cols = cols ?? preset.cols;
+  rows = rows ?? preset.rows;
 
   return { preset, presetKey, cols, rows };
 }
