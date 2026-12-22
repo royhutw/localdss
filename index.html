@@ -473,6 +473,7 @@
     <span class="status-item" id="status-time-range">–</span>
     <span class="status-item" id="status-layout">Layout: –</span>
     <span class="status-item" id="status-poll">Polling: –</span>
+    <span class="status-item" id="status-files">–</span>
     <span class="status-item" id="status-mem">–</span>
   </div>
 </div>
@@ -522,6 +523,7 @@ const transOverlay   = document.getElementById('transition-overlay');
 const statusProgram  = document.getElementById('status-program');
 const statusTimeRange= document.getElementById('status-time-range');
 const statusPoll     = document.getElementById('status-poll');
+const statusFiles    = document.getElementById('status-files');
 const statusMem      = document.getElementById('status-mem');
 const statusLayout   = document.getElementById('status-layout');
 const dotRun         = document.getElementById('dot-run');
@@ -552,10 +554,23 @@ document.getElementById('btn-launch').addEventListener('click', async () => {
     dirHandle = await window.showDirectoryPicker({ mode: 'read' });
     setStep('step-dir', 'done');
 
-    // 2. Load & validate config
+        // 2. Load & validate config
     setStep('step-json', 'active');
-    config = await loadConfig();
-    await preloadMediaCache(config);
+    try {
+      config = await loadConfig();
+    } catch (e) {
+      if (e.name === 'NotFoundError') {
+        throw new Error('所選資料夾中找不到 program.json，請確認後重試。');
+      }
+      throw e;
+    }
+
+    // Preload is best-effort: missing media files are reported but do not
+    // block startup, so the signage still runs with available content.
+    const missing = await preloadMediaCache(config);
+    if (missing.length) {
+      console.warn(`[Launch] ${missing.length} 個檔案缺失，仍以可用內容啟動。`);
+    }
     setStep('step-json', 'done');
 
     // 3. Launch fullscreen + signage
@@ -592,37 +607,87 @@ function collectMediaFiles(obj) {
   const files = new Set();
   for (const sched of obj?.schedules || []) {
     for (const slot of sched.slots || []) {
-      for (const filename of slot.files || []) {
-        if (filename) files.add(filename);
+      if (!Array.isArray(slot?.files)) continue;
+      for (const filename of slot.files) {
+        // Only non-empty strings can be resolved to a file handle.
+        if (typeof filename === 'string' && filename.trim()) {
+          files.add(filename.trim());
+        }
       }
     }
   }
   return [...files];
 }
 
-async function preloadMediaCache(obj) {
-  const filenames = collectMediaFiles(obj);
-  const nextCache = new Map();
+// Filenames referenced by the config that could not be loaded.
+// Surfaced in the status bar and console so a typo in program.json is
+// visible on screen instead of silently breaking playback.
+let missingFiles = [];
 
-  for (const filename of filenames) {
-    if (mediaCache.has(filename)) {
-      nextCache.set(filename, mediaCache.get(filename));
-      continue;
-    }
+// Resolve one filename to a cached entry. Returns null (never throws) when
+// the file is missing or unreadable, so a single bad entry cannot abort the
+// whole preload — the signage should still run with whatever is available.
+async function cacheMediaFile(filename) {
+  if (mediaCache.has(filename)) return mediaCache.get(filename);
 
+  try {
     const fileHandle = await dirHandle.getFileHandle(filename);
     const file       = await fileHandle.getFile();
     const blobUrl    = URL.createObjectURL(file);
-    nextCache.set(filename, { file, blobUrl });
+    const entry      = { file, blobUrl };
+    mediaCache.set(filename, entry);
+    return entry;
+  } catch (e) {
+    console.warn(`[Preload] 無法載入檔案: ${filename}`, e);
+    return null;
+  }
+}
+
+async function preloadMediaCache(obj) {
+  const filenames = collectMediaFiles(obj);
+  const missing   = [];
+
+  for (const filename of filenames) {
+    const entry = await cacheMediaFile(filename);
+    if (!entry) missing.push(filename);
   }
 
+  // Drop cache entries that the current config no longer references.
+  const referenced = new Set(filenames);
   for (const [filename, entry] of mediaCache.entries()) {
-    if (!nextCache.has(filename)) {
+    if (!referenced.has(filename)) {
       URL.revokeObjectURL(entry.blobUrl);
+      mediaCache.delete(filename);
     }
   }
 
-  mediaCache = nextCache;
+  missingFiles = missing;
+
+  if (missing.length) {
+    console.warn(
+      `[Preload] ${missing.length}/${filenames.length} 個檔案無法載入：\n` +
+      missing.map(f => `  - ${f}`).join('\n')
+    );
+  }
+
+  updateStatusFiles();
+  return missing;
+}
+
+// Render the missing-file indicator in the status bar.
+function updateStatusFiles() {
+  if (!statusFiles) return;
+
+  if (!missingFiles.length) {
+    statusFiles.textContent = `檔案: ✓ ${mediaCache.size}`;
+    statusFiles.style.color = '';
+    return;
+  }
+
+  const preview = missingFiles.slice(0, 2).join(', ');
+  const more    = missingFiles.length > 2 ? ` +${missingFiles.length - 2}` : '';
+  statusFiles.textContent = `檔案: ⚠ 缺少 ${missingFiles.length} 個 (${preview}${more})`;
+  statusFiles.style.color = 'var(--warn)';
 }
 
 function validateConfig(obj) {
@@ -892,27 +957,37 @@ class SlotManager {
     this.scheduleNext();
   }
 
-  async showCurrent() {
+    async showCurrent() {
     const filename = this.files[this.cursor];
-    const ext      = filename.split('.').pop().toLowerCase();
-    const isVideo  = ['mp4','webm','ogg'].includes(ext);
-
-    let cached, blobUrl;
-    try {
-      cached = mediaCache.get(filename);
-      if (!cached) {
-        const fileHandle = await dirHandle.getFileHandle(filename);
-        const file       = await fileHandle.getFile();
-        blobUrl          = URL.createObjectURL(file);
-        cached           = { file, blobUrl };
-        mediaCache.set(filename, cached);
-      }
-      blobUrl = cached.blobUrl;
-    } catch (e) {
-      console.error(`無法讀取檔案: ${filename}`, e);
+    if (!filename || typeof filename !== 'string') {
+      console.warn(`[Slot ${this.index}] 無效的檔案名稱:`, filename);
       this.advanceCursor();
       return;
     }
+    const ext      = filename.split('.').pop().toLowerCase();
+    const isVideo  = ['mp4','webm','ogg'].includes(ext);
+
+        // cacheMediaFile() never throws — it returns null for missing/unreadable
+    // files, so a bad filename skips to the next one instead of killing the
+    // slot's playback loop.
+    const cached = await cacheMediaFile(filename);
+    if (!cached) {
+      if (!missingFiles.includes(filename)) missingFiles.push(filename);
+      updateStatusFiles();
+      this.advanceCursor();
+      // If every file in this slot is unavailable, show a message rather than
+      // leaving a blank cell.
+      if (this.files.every(f => !mediaCache.has(f))) {
+        const msg = this.el.querySelector('.slot-msg');
+        if (msg) {
+          msg.style.display = '';
+          msg.innerHTML = `<div class="icon">⚠️</div><div>檔案無法載入</div>
+                           <div style="color:#444;font-size:10px;margin-top:6px;">${filename}</div>`;
+        }
+      }
+      return;
+    }
+    const blobUrl = cached.blobUrl;
 
     // Clear previous media
     const prev = this.el.querySelector('img, video');
