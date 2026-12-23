@@ -314,6 +314,11 @@
       display: flex; align-items: center;
     }
 
+        /* Seamless marquee: the track holds TWO identical copies of the text and
+       animates from 0 to -50% of its own width. When the animation loops,
+       copy #2 sits exactly where copy #1 started, so there is no visible gap
+       between cycles (the old padding-left:100% + translateX(-100%) approach
+       left an empty stretch whenever the text was shorter than the viewport). */
     #marquee-track {
       display: inline-flex; align-items: center;
       white-space: nowrap;
@@ -321,12 +326,16 @@
       animation: marquee-scroll 30s linear infinite;
       font-size: 40px;
       color: white;
-      padding-left: 100%;
+    }
+
+    .marquee-copy {
+      display: inline-block;
+      padding-right: 100vw;   /* gap between the two copies */
     }
 
     @keyframes marquee-scroll {
       from { transform: translateX(0); }
-      to   { transform: translateX(-100%); }
+      to   { transform: translateX(-50%); }
     }
 
     /* =============================================
@@ -498,6 +507,7 @@ let pollInterval   = null;   // setInterval handle for config polling
 let clockInterval  = null;   // setInterval handle for clock
 let uiLayout       = 'v3';   // Layout chosen in launch screen UI
 let mediaCache     = new Map(); // filename -> { file, blobUrl }
+let standbyShown   = false;  // Whether the standby screen is currently rendered
 
 // Layout preset definitions
 // Each preset: { type: 'v'|'h', slots: number, gridCols, gridRows, dividerClass }
@@ -690,13 +700,80 @@ function updateStatusFiles() {
   statusFiles.style.color = 'var(--warn)';
 }
 
+// NOTE: VALID_DAY_NAMES is initialized next to DAY_NAMES (in the SCHEDULE
+// EVALUATOR section) — it cannot be built here because DAY_NAMES is declared
+// later in the script and would be in its temporal dead zone.
+const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+
 function validateConfig(obj) {
-  if (!obj.schedules || !Array.isArray(obj.schedules)) {
-    throw new Error('program.json 缺少 schedules 陣列');
+  if (!obj || typeof obj !== 'object') {
+    throw new Error('program.json 內容必須為物件');
   }
+  if (!Array.isArray(obj.schedules) || obj.schedules.length === 0) {
+    throw new Error('program.json 缺少 schedules 陣列（或為空）');
+  }
+
+  const seenIds = new Set();
+
   for (const s of obj.schedules) {
-    if (!s.programId)  throw new Error(`排程缺少 programId`);
-    if (!s.slots || !Array.isArray(s.slots)) throw new Error(`${s.programId} 缺少 slots`);
+    if (!s || typeof s !== 'object') throw new Error('schedules 內含無效項目');
+    if (!s.programId || typeof s.programId !== 'string') {
+      throw new Error(`排程缺少有效的 programId: ${JSON.stringify(s)}`);
+    }
+    if (seenIds.has(s.programId)) {
+      throw new Error(`重複的 programId: ${s.programId}`);
+    }
+    seenIds.add(s.programId);
+
+    if (!Array.isArray(s.slots) || s.slots.length === 0) {
+      throw new Error(`${s.programId} 缺少 slots（或為空）`);
+    }
+
+    // days: each entry must be a valid English day name
+    if (s.days !== undefined) {
+      if (!Array.isArray(s.days) || s.days.length === 0) {
+        throw new Error(`${s.programId} 的 days 必須為非空陣列`);
+      }
+      for (const d of s.days) {
+        if (!VALID_DAY_NAMES.has(d)) {
+          throw new Error(`${s.programId} 的 days 含無效值: "${d}"（需為 ${DAY_NAMES.join('/')}）`);
+        }
+      }
+    }
+
+        // Time windows: HH:MM 24-hour format. endTime <= startTime is allowed —
+    // it denotes an overnight window that wraps past midnight.
+    if (s.startTime !== undefined) {
+      if (typeof s.startTime !== 'string' || !HHMM_RE.test(s.startTime)) {
+        throw new Error(`${s.programId} 的 startTime 格式錯誤: "${s.startTime}"（需為 HH:MM）`);
+      }
+    }
+    if (s.endTime !== undefined) {
+      if (typeof s.endTime !== 'string' || !HHMM_RE.test(s.endTime)) {
+        throw new Error(`${s.programId} 的 endTime 格式錯誤: "${s.endTime}"（需為 HH:MM）`);
+      }
+    }
+
+    // Slots: each must declare a non-empty files array of non-empty strings
+    for (const slot of s.slots) {
+      if (!slot || typeof slot !== 'object') {
+        throw new Error(`${s.programId} 的 slots 內含無效項目`);
+      }
+      if (!Array.isArray(slot.files) || slot.files.length === 0) {
+        throw new Error(`${s.programId} 的 slot "${slot.id || '?'}" 缺少 files（或為空）`);
+      }
+      for (const f of slot.files) {
+        if (typeof f !== 'string' || !f.trim()) {
+          throw new Error(`${s.programId} 的 slot "${slot.id || '?'}" 含無效檔名: ${JSON.stringify(f)}`);
+        }
+      }
+      if (slot.duration !== undefined) {
+        const d = Number(slot.duration);
+        if (!Number.isFinite(d) || d < 100) {
+          throw new Error(`${s.programId} 的 slot "${slot.id || '?'}" duration 無效: ${slot.duration}（需 ≥ 100ms）`);
+        }
+      }
+    }
   }
 }
 
@@ -734,6 +811,7 @@ async function startSignage() {
 //  SCHEDULE EVALUATOR
 // ══════════════════════════════════════════════════════════
 const DAY_NAMES = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+const VALID_DAY_NAMES = new Set(DAY_NAMES);
 
 async function evaluateSchedule() {
   const now     = new Date();
@@ -743,20 +821,43 @@ async function evaluateSchedule() {
   let matched = null;
   for (const sched of config.schedules) {
     if (sched.days && !sched.days.includes(dayName)) continue;
-    if (sched.startTime && hhmm < sched.startTime) continue;
-    if (sched.endTime   && hhmm >= sched.endTime)  continue;
+
+    // Time-window matching, including overnight windows that wrap past
+    // midnight (e.g. startTime "20:00", endTime "02:00").
+    if (sched.startTime && sched.endTime) {
+      if (sched.startTime <= sched.endTime) {
+        // Normal window: startTime <= now < endTime
+        if (hhmm < sched.startTime || hhmm >= sched.endTime) continue;
+      } else {
+        // Overnight window: now >= startTime OR now < endTime
+        if (hhmm < sched.startTime && hhmm >= sched.endTime) continue;
+      }
+    } else if (sched.startTime) {
+      if (hhmm < sched.startTime) continue;
+    } else if (sched.endTime) {
+      if (hhmm >= sched.endTime) continue;
+    }
+
     matched = sched;
     break;
   }
 
-  if (!matched) {
-    // No active program — show standby
-    showStandby();
+    if (!matched) {
+    // No active program — show standby. Only rebuild the standby screen when
+    // it is not already displayed; re-rendering every 30s caused needless
+    // DOM churn (and would restart any CSS animations on it).
+    if (!standbyShown) {
+      showStandby();
+    }
     return;
   }
 
-  // Same program still active? Skip reload
-  if (activeProgram && activeProgram.programId === matched.programId) return;
+    // Same program still active? Skip reload. Reset the standby flag so the
+  // next standby transition rebuilds the screen.
+  if (activeProgram && activeProgram.programId === matched.programId) {
+    standbyShown = false;
+    return;
+  }
 
   // Switch program
   await switchProgram(matched);
@@ -767,8 +868,9 @@ async function switchProgram(sched) {
   transOverlay.classList.add('active');
   await sleep(420);
 
-  // Destroy old managers
+    // Destroy old managers
   destroyAllSlots();
+  standbyShown = false;
 
   activeProgram = sched;
 
@@ -794,11 +896,11 @@ async function switchProgram(sched) {
   statusTimeRange.textContent = `${sched.startTime || '–'} ~ ${sched.endTime || '–'}`;
   dotRun.className = 'status-dot';
 
-  // Update marquee text
+    // Update marquee text
   if (sched.marquee) {
-    marqueeTrack.textContent = sched.marquee;
+    setMarqueeText(sched.marquee);
   } else if (config.styles?.marquee?.text) {
-    marqueeTrack.textContent = config.styles.marquee.text;
+    setMarqueeText(config.styles.marquee.text);
   }
 
   // Fade in
@@ -808,6 +910,7 @@ async function switchProgram(sched) {
 function showStandby() {
   destroyAllSlots();
   activeProgram = null;
+  standbyShown = true;
   gridContainer.innerHTML = `
     <div class="slot" style="grid-column:1/-1">
       <div class="slot-msg">
@@ -1100,12 +1203,25 @@ class SlotManager {
     this.cursor = (this.cursor + 1) % Math.max(this.files.length, 1);
   }
 
-    destroy() {
+        destroy() {
     clearTimeout(this.timer);
+    this.timer = null;
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;
     }
+    // Release video decoder resources: stop playback, detach the source and
+    // force the media element to drop its decoded frames. Without this, a
+    // 24/7 run accumulates decoders every time a program switches.
+    const media = this.el?.querySelector('video');
+    if (media) {
+      try {
+        media.pause();
+        media.removeAttribute('src');
+        media.load();   // triggers resource release per HTMLMediaElement spec
+      } catch (e) { /* element already detached */ }
+    }
+    if (this.el) this.el.innerHTML = '';
   }
 }
 
@@ -1171,14 +1287,33 @@ function applyOverlayStyles() {
   if (marqueeStyle.background) marqueeWrapper.style.background = marqueeStyle.background;
 
   // Marquee text
-  if (marqueeStyle.fontSize) marqueeTrack.style.fontSize = marqueeStyle.fontSize;
+    if (marqueeStyle.fontSize) marqueeTrack.style.fontSize = marqueeStyle.fontSize;
   if (marqueeStyle.color)    marqueeTrack.style.color    = marqueeStyle.color;
-  if (marqueeStyle.text)     marqueeTrack.textContent    = marqueeStyle.text;
+  if (marqueeStyle.text)     setMarqueeText(marqueeStyle.text);
 
   // Speed: allow custom duration on animation
   if (marqueeStyle.speed) {
     marqueeTrack.style.animationDuration = marqueeStyle.speed;
   }
+}
+
+// ══════════════════════════════════════════════════════════
+//  MARQUEE
+// ══════════════════════════════════════════════════════════
+// The track contains two identical copies so the -50% loop is seamless.
+// Restarting the animation on text change avoids a mid-scroll jump.
+function setMarqueeText(text) {
+  marqueeTrack.innerHTML = '';
+  for (let i = 0; i < 2; i++) {
+    const copy = document.createElement('span');
+    copy.className = 'marquee-copy';
+    copy.textContent = text;
+    marqueeTrack.appendChild(copy);
+  }
+  // Restart the CSS animation from the beginning
+  marqueeTrack.style.animation = 'none';
+  void marqueeTrack.offsetWidth;   // force reflow
+  marqueeTrack.style.animation = '';
 }
 
 // ══════════════════════════════════════════════════════════
@@ -1204,16 +1339,56 @@ function sleep(ms) {
   return new Promise(r => setTimeout(r, ms));
 }
 
-// Re-evaluate schedule every minute (catches time-window changes)
-setInterval(() => {
-  if (activeProgram !== null || config !== null) {
-    evaluateSchedule().catch(console.error);
+// Re-evaluate schedule every 30s (catches time-window changes). Guarded so
+// overlapping evaluations cannot start while a previous one is still running
+// (e.g. a slow switchProgram mid-transition).
+let evaluating = false;
+setInterval(async () => {
+  if (config === null || evaluating) return;
+  evaluating = true;
+  try {
+    await evaluateSchedule();
+  } catch (e) {
+    console.error(e);
+  } finally {
+    evaluating = false;
   }
 }, 30_000);
 
-// Prevent accidental window unload
+// Prevent accidental window unload — but only when the operator explicitly
+// arms the guard (press "L" twice within 2s). An unconditional prompt would
+// block the recommended periodic-restart maintenance routine.
+let unloadGuardArmed = false;
+let armTimer = null;
+
 window.addEventListener('beforeunload', e => {
-  if (config) { e.preventDefault(); e.returnValue = ''; }
+  if (unloadGuardArmed) { e.preventDefault(); e.returnValue = ''; }
+});
+
+// Keyboard shortcuts:
+//   L L  — toggle the unload guard (double-press within 2s)
+//   F    — toggle fullscreen
+//   R    — reload config immediately (same as waiting for the next poll)
+window.addEventListener('keydown', async e => {
+  if (!config) return;
+  const key = e.key.toLowerCase();
+
+  if (key === 'l') {
+    unloadGuardArmed = !unloadGuardArmed;
+    clearTimeout(armTimer);
+    if (unloadGuardArmed) {
+      armTimer = setTimeout(() => { unloadGuardArmed = false; }, 2000);
+    }
+    console.log(`[Shortcut] 離開防護${unloadGuardArmed ? '已開啟（2 秒內自動關閉）' : '已關閉'}`);
+  } else if (key === 'f') {
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    } else {
+      document.documentElement.requestFullscreen().catch(() => {});
+    }
+  } else if (key === 'r') {
+    pollConfig().catch(console.error);
+  }
 });
 </script>
 </body>
